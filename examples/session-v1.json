@@ -1,0 +1,76 @@
+{
+  "session.json": {
+    "format_version": 1,
+    "workspace": "/example/workspace",
+    "root_checkpoint_id": "start"
+  },
+  "checkpoints/start/checkpoint.json": {
+    "id": "start",
+    "parent_checkpoint_id": null,
+    "source_branch": null,
+    "root_checkpoint_id": "start"
+  },
+  "checkpoints/start/manifest.json": {
+    "format_version": 1,
+    "entries": {
+      "policy.json": {
+        "mode": 420,
+        "mtime_ns": 1600000000000000000,
+        "type": "file",
+        "sha256": "348be910b5e9fe54acbbc1887d8113d3056e111c8196307906499967fa9aa9cf"
+      }
+    }
+  },
+  "checkpoints/start/state.json": {
+    "task": {
+      "goal": "复核重试策略"
+    },
+    "step": "choose_plan",
+    "tool_calls": []
+  },
+  "branches/A/branch.json": {
+    "name": "A",
+    "checkpoint_id": "start",
+    "root_checkpoint_id": "start"
+  },
+  "branches/A/state.json": {
+    "task": {
+      "goal": "复核重试策略"
+    },
+    "step": "finished",
+    "tool_calls": [
+      {
+        "tool": "set_max_attempts",
+        "path": "policy.json",
+        "args": {
+          "limit": 3
+        },
+        "result": {
+          "before": 1,
+          "after": 3
+        }
+      },
+      {
+        "tool": "replay_request",
+        "result": {
+          "observed": [
+            "timeout",
+            "timeout",
+            "ok"
+          ]
+        }
+      }
+    ],
+    "result": {
+      "test": "连续两次超时后恢复",
+      "passed": true,
+      "reason": null
+    }
+  },
+  "checkpoints/after-A/checkpoint.json": {
+    "id": "after-A",
+    "parent_checkpoint_id": "start",
+    "source_branch": "A",
+    "root_checkpoint_id": "start"
+  }
+}
