@@ -91,14 +91,13 @@ class SnapshotTests(unittest.TestCase):
         script = self.source / "bin/task"
         script.write_bytes(b"run")
         script.chmod(0o750)
-        chmod = os.chmod
 
-        def drop_execute_bit(path, mode, **kwargs):
+        def drop_execute_bit(path, mode):
             if path == self.files / "bin/task":
                 mode &= ~stat.S_IXUSR
-            chmod(path, mode, **kwargs)
+            os.chmod(path, mode)
 
-        with patch("os.chmod", side_effect=drop_execute_bit):
+        with patch.object(Path, "chmod", drop_execute_bit):
             with self.assertRaisesRegex(ValueError, "bin/task"):
                 snapshots.capture_tree(self.source, self.files)
         self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o750)
