@@ -1,20 +1,39 @@
 import argparse
-from pathlib import Path
+import json
+import math
 import sys
+from decimal import Decimal
+from pathlib import Path
 
 from . import demo, session
 
 
-def compare(run: Path) -> None:
-    for name in demo.PLANS:
-        state = session.read_json(run / "branches" / name / "state.json")
-        result = state["result"]
-        print(f"分支 {name}")
-        print(session.file_diff(run, name, demo.POLICY), end="")
+def _print_result(result) -> None:
+    if not isinstance(result, dict):
+        return
+    if result.get("summary"):
+        print(result["summary"])
+    if result.get("test") and isinstance(result.get("passed"), bool):
         status = "通过" if result["passed"] else "失败"
         print(f"测试：{result['test']} · {status}")
-        if result["reason"]:
+        if not result["passed"] and result.get("reason"):
             print(f"失败原因：{result['reason']}")
+
+
+def compare(run: Path, branch: str | None = None) -> None:
+    names = session.branch_names(run) if branch is None else [branch]
+    if not names:
+        print("尚无可比较的分支。")
+    for name in names:
+        state = session.branch_state(run, name)
+        difference = session.file_diff(run, name, demo.POLICY)
+        writeback = session.file_diff(run, name, demo.POLICY, for_apply=True)
+        print(f"分支 {name}（相对于父检查点）")
+        print(difference.removesuffix("\n") or f"{demo.POLICY} 无改动")
+        if writeback != difference:
+            print("写回预览（相对于导入时的工作区）")
+            print(writeback.removesuffix("\n") or f"{demo.POLICY} 无改动")
+        _print_result(state.get("result"))
         print()
 
 
@@ -33,27 +52,92 @@ def run_demo(run: Path) -> None:
     print("原工作区仍保留初始值。要写回，请用 apply 指定 A 或 B。")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(prog="worldline", description="Worldline 分叉式沙箱演示")
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="worldline", description="创建检查点、恢复分支并审阅工作区改动")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, help_text in (
-        ("demo", "在新目录创建检查点并运行两条演示分支"),
-        ("compare", "查看已运行分支的文件差异和测试结果"),
-        ("apply", "将指定分支的文件改动写回原工作区"),
-    ):
+
+    def add_command(name, help_text):
         command = commands.add_parser(name, help=help_text, description=help_text)
-        command.add_argument("run", type=Path, help="演示目录")
-        if name == "apply":
-            command.add_argument("branch", choices=demo.PLANS, help="要写回的分支")
-    args = parser.parse_args()
+        command.add_argument("run", type=Path, metavar="RUN", help="会话目录")
+        return command
+
+    add_command("demo", "在新目录创建检查点并运行两条演示分支")
+    checkpoint = add_command("checkpoint", "导入已有工作区或从已完成的分支保存检查点")
+    source = checkpoint.add_mutually_exclusive_group(required=True)
+    source.add_argument("--workspace", type=Path, metavar="DIR", help="要导入的工作区")
+    source.add_argument("--from-branch", metavar="NAME", help="作为检查点来源的已完成分支")
+    checkpoint.add_argument("--id", metavar="ID", help="检查点 ID，省略时自动生成")
+    checkpoint.add_argument("--state", type=Path, metavar="FILE", help="导入工作区时使用的 JSON 状态文件")
+
+    fork = add_command("fork", "从指定检查点恢复并运行新分支")
+    fork.add_argument("checkpoint", metavar="CHECKPOINT", help="起始检查点 ID")
+    fork.add_argument("branch", metavar="BRANCH", help="新分支名")
+    fork.add_argument(
+        "--plan", choices=demo.ACTIONS, default="inspect", help="要运行的内置方案（默认 inspect）"
+    )
+
+    compare_cmd = add_command("compare", "查看已完成分支的文件差异和运行结果")
+    compare_cmd.add_argument("branch", metavar="BRANCH", nargs="?", help="只查看这个分支，省略时列出全部")
+    apply_cmd = add_command("apply", "将指定分支的文件改动写回原工作区")
+    apply_cmd.add_argument("branch", metavar="BRANCH", help="要写回的分支")
+    return parser.parse_args()
+
+
+def _read_state(path: Path) -> dict:
+    # 状态要经过 JSON → Python → JSON。不能无损表示的输入在发布前报告。
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"重复字段 {key!r}")
+            result[key] = value
+        return result
+
+    def exact_float(token):
+        number = float(token)
+        if not math.isfinite(number) or Decimal(str(number)) != Decimal(token):
+            raise ValueError(f"无法无损保存数值 {token}，可用字符串传入高精度数值")
+        return number
+
+    try:
+        state = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys,
+            parse_float=exact_float, parse_constant=exact_float,
+        )
+    except ValueError as error:
+        raise ValueError(f"状态文件 {path} 无法解析：{error}") from error
+    if not isinstance(state, dict):
+        raise ValueError(f"状态文件 {path} 应为 JSON 对象")
+    return state
+
+
+def main() -> int:
+    args = _parse_args()
     try:
         if args.command == "demo":
             run_demo(args.run)
+        elif args.command == "checkpoint":
+            state = _read_state(args.state) if args.state is not None else None
+            checkpoint_id = session.create_checkpoint(
+                args.run,
+                workspace=args.workspace,
+                from_branch=args.from_branch,
+                checkpoint_id=args.id,
+                state=state,
+            )
+            print(checkpoint_id)
+        elif args.command == "fork":
+            session.run_branch(
+                args.run, args.branch, demo.ACTIONS[args.plan], checkpoint_id=args.checkpoint
+            )
+            print(f"已从检查点 {args.checkpoint} 运行分支 {args.branch}。")
         elif args.command == "compare":
-            compare(args.run)
-        else:
-            session.apply_file(args.run, args.branch, demo.POLICY)
-            print(f"已写回分支 {args.branch} 的 {demo.POLICY}")
+            compare(args.run, args.branch)
+        elif args.command == "apply":
+            if session.apply_file(args.run, args.branch, demo.POLICY):
+                print(f"已写回分支 {args.branch} 的 {demo.POLICY}")
+            else:
+                print(f"分支 {args.branch} 的 {demo.POLICY} 无改动。")
     except (session.ConflictError, OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1

@@ -2,7 +2,7 @@
 
 Worldline 的目标是一个完整的 AI Agent 分叉式沙箱。Agent 在任务中保存检查点，从那里恢复多条独立的执行分支。人可以审阅每条分支的行动和结果，选择一条分支，把它的文件改动带回原工作区。
 
-当前交付的 v0 是一条可复现的 CLI 演示，只需 Python 3.10+ 标准库。
+当前的 M1 CLI 可在 Linux 上为已有工作区创建检查点、恢复分支并审阅结果。它只依赖 Python 3.10+ 标准库，使用目录副本运行内置的可信动作。
 
 从这份原型到 Linux 单机 v1.0 的交付范围、里程碑和验收标准见 [Worldline 项目计划](docs/superpowers/plans/2026-12-06-worldline-project-plan.md)。
 
@@ -25,15 +25,48 @@ python3 -m worldline apply ./worldline-demo A
 
 也可以显式选择 B。测试结果供人判断。要观察冲突，换一个新目录运行 `demo`，手动编辑其中的 `workspace/policy.json` 再执行 `apply`。命令会报出冲突路径，以非零状态退出，保留编辑后的文件。
 
+## 给真实工作区建立检查点
+
+下面的命令以当前项目为工作区，将会话放在项目外。默认的 `inspect` 动作会把分支顶层的条目名记入该分支的工具历史。每条命令都可以在新进程中执行。
+
+```sh
+run_dir=$(mktemp -d)/session
+python3 -B -m worldline checkpoint "$run_dir" --workspace . --id start
+python3 -B -m worldline fork "$run_dir" start A
+python3 -B -m worldline checkpoint "$run_dir" --from-branch A --id after-A
+python3 -B -m worldline fork "$run_dir" start B
+python3 -B -m worldline fork "$run_dir" after-A child
+python3 -B -m worldline compare "$run_dir"
+```
+
+A 和 B 都从 `start` 恢复。即使在 A 结束后编辑原工作区，B 读到的仍是建点时的版本。`child` 从 `after-A` 恢复，会继承 A 的工具记录。省略 `--id` 时程序生成检查点 ID，成功后将 ID 写到标准输出。对同一会话和工作区再次使用 `--workspace` 可以保存另一份现场，原始写回基线仍取首次导入时的版本。
+
+导入工作区时可用 `--state FILE` 传入 UTF-8 JSON，例如 `{"task":{"goal":"审阅草稿"},"step":"choose_plan","tool_calls":[]}`。状态对象的字段名应唯一。需要保留超出浮点精度的小数时，可传字符串。遇到会在读写中丢失信息的输入，CLI 会在发布前报告错误。从分支建点时，文件和状态都取自该分支。
+
+若工作区已有普通文件 `policy.json` 且含唯一的顶层整数 `max_attempts`，可在 `fork` 时指定 `--plan A` 或 `--plan B` 运行重试演示。方案只替换这个整数，保留其他字段和文件格式。
+
+`compare RUN BRANCH` 可单独查看一条分支。它展示 `policy.json` 相对父检查点的差异。若分支继承了更早的修改，CLI 还会展示相对首次导入基线的写回预览。决定采用该分支后使用 `apply RUN BRANCH`。M1 只写回 `policy.json` 的内容，其他文件参与快照和恢复。对任意文件增删改的审阅和写回列在 M4。
+
+### 磁盘格式
+
+| 相对会话目录的路径 | 内容 |
+| --- | --- |
+| `session.json` | 格式版本、原工作区绝对路径和原始检查点 ID。新会话目录默认仅当前用户可访问 |
+| `checkpoints/<id>/` | `checkpoint.json` 记录来源，`state.json` 保存任务状态和调用历史，`files/` 保存文件，`manifest.json` 记录文件清单 |
+| `branches/<name>/` | `branch.json` 关联起始检查点和写回基线，`files/` 与 `state.json` 保存本分支的工作目录、执行记录和结果 |
+
+清单使用相对路径，包含隐藏文件、未提交的修改和空目录，跳过 Git 的 `.git` 元数据。普通文件记录权限、修改时间及 SHA-256 摘要。符号链接按链接保存，内置写操作只处理普通文件。导入时会核对复制前后的条目，恢复时再对照清单。发现变动、特殊文件或存储无法保留的权限和时间精度时，命令报告失败。只有完整的检查点或分支才可见，强制终止进程后可能留下私有暂存目录。格式样例按相对路径列出七份实际生成的 JSON 记录。[会话格式样例](examples/session-v1.json)
+
 ## 简短设计
 
 | 部分 | 职责 |
 | --- | --- |
-| `worldline/session.py` | 保存检查点，从基线恢复各分支的文件和程序状态，计算文件差异，核对基线并写回。 |
-| `worldline/demo.py` | 准备样例任务和两个可信执行方案。每个方案接收分支目录和恢复的状态，修改配置后重放测试。 |
-| `worldline/__main__.py` | 组织 `demo`、`compare`、`apply`，展示结果，要求写回时给出明确分支名。 |
+| `worldline/session.py` | 发布检查点和分支，恢复状态，区分父检查点与写回基线，执行冲突检查和写回。 |
+| `worldline/snapshots.py` | 复制真实工作区并生成清单，核对导入期间观察到的变化。 |
+| `worldline/demo.py` | 提供可信的目录查看、修改配置和重放测试动作。 |
+| `worldline/__main__.py` | 提供演示、检查点、分叉、比较和显式写回命令。 |
 
-一次演示的目录如下。程序只在初始化样例和显式写回时写原工作区。
+为兼容旧会话，`demo` 使用下列 v0 布局。`compare` 与 `apply` 可直接读取它。程序只在初始化样例和显式写回时写原工作区。
 
 ```text
 worldline-demo/
@@ -93,7 +126,7 @@ flowchart TB
 
 Linux 隔离后端限制工具进程可访问的文件、网络和计算资源。只有宿主的工作区管理模块持有原工作区的写回权限，用户选定分支并通过基线检查后才执行写回。
 
-后续先让调用方传入真实工作区和任务状态，在不同步骤创建和恢复检查点，再对接 C++ 引擎。将写回扩展到多文件时，需先核对所有待写路径，再整体接受或拒绝所选分支的改动。并行调度可复用同一套检查点和人工选择流程。
+下一个里程碑 M2 将从 Python 编排器调用独立的 C++ 引擎，用内置动作验证协议。多文件写回需要先核对所有待写路径，并行调度则可复用现有的检查点和人工选择流程。
 
 ## 验证
 
@@ -101,4 +134,4 @@ Linux 隔离后端限制工具进程可访问的文件、网络和计算资源�
 python3 -m unittest discover -s tests -v
 ```
 
-三项测试分别检查两条分支的起始文件和调用历史、比较前后原工作区的内容及显式选择的效果、冲突退出后用户文件的实际字节。
+测试涵盖 v0 兼容性、真实工作区快照、多个检查点和子分支、跨进程比较，以及显式选择和冲突保护。
