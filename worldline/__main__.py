@@ -6,7 +6,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from . import demo, engine_client, session
+from . import demo, engine_client, review, session
 
 
 def _print_result(result) -> None:
@@ -26,14 +26,30 @@ def compare(run: Path, branch: str | None = None) -> None:
     if not names:
         print("尚无可比较的分支。")
     for name in names:
-        state = session.branch_state(run, name)
-        difference = session.file_diff(run, name, demo.POLICY)
-        writeback = session.file_diff(run, name, demo.POLICY, for_apply=True)
+        candidate = session.review_branch(run, name)
+        state = candidate.state
+        difference = candidate.changes()
+        writeback = candidate.changes(for_apply=True)
         print(f"分支 {name}（相对于父检查点）")
-        print(difference.removesuffix("\n") or f"{demo.POLICY} 无改动")
+        print(f"结果 ID {candidate.result_id}")
+        if candidate.legacy:
+            print("旧版未封存结果，仅处理 policy.json")
+        if not difference:
+            print("无改动")
+        for change in difference:
+            print(review.format_change(candidate, change), end="")
         if writeback != difference:
             print("写回预览（相对于导入时的工作区）")
-            print(writeback.removesuffix("\n") or f"{demo.POLICY} 无改动")
+            if not writeback:
+                print("无改动")
+            for change in writeback:
+                print(review.format_change(candidate, change, for_apply=True), end="")
+        for call in state.get("tool_calls", []):
+            if isinstance(call, dict) and isinstance(call.get("tool"), str):
+                description = review.display(call["tool"])
+                if isinstance(call.get("result"), dict) and type(call["result"].get("exit_code")) is int:
+                    description += f"（退出码 {call['result']['exit_code']}）"
+                print(f"工具 {description}")
         _print_result(state.get("result"))
         print()
 
@@ -86,6 +102,10 @@ def _parse_args() -> argparse.Namespace:
     compare_cmd.add_argument("branch", metavar="BRANCH", nargs="?", help="只查看这个分支，省略时列出全部")
     apply_cmd = add_command("apply", "将指定分支的文件改动写回原工作区")
     apply_cmd.add_argument("branch", metavar="BRANCH", help="要写回的分支")
+    apply_cmd.add_argument("--result-id", metavar="ID", help="只允许使用已审阅的结果 ID")
+    recovery = apply_cmd.add_mutually_exclusive_group()
+    recovery.add_argument("--resume", action="store_true", help="继续同一分支未完成的写回")
+    recovery.add_argument("--rollback", action="store_true", help="撤销未完成的写回，保留用户新编辑")
     return parser.parse_args()
 
 
@@ -162,10 +182,16 @@ def main() -> int:
         elif args.command == "compare":
             compare(args.run, args.branch)
         elif args.command == "apply":
-            if session.apply_file(args.run, args.branch, demo.POLICY):
-                print(f"已写回分支 {args.branch} 的 {demo.POLICY}")
+            record = session.apply_branch(
+                args.run, args.branch, result_id=args.result_id, resume=args.resume, rollback=args.rollback,
+            )
+            if args.rollback:
+                print(f"已回滚分支 {args.branch} 的未完成写回。")
+            elif record["written"]:
+                print(f"已写回分支 {args.branch} 的 {record['written']} 项改动。")
             else:
-                print(f"分支 {args.branch} 的 {demo.POLICY} 无改动。")
+                print(f"分支 {args.branch} 无改动。")
+            print(f"结果 ID {record['result_id']}，写回记录 {record['transaction_id']}")
     except KeyboardInterrupt:
         print("操作已中断。", file=sys.stderr)
         return 130
