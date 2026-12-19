@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
-from . import snapshots
+from . import engine_client, snapshots
 
 
 FORMAT_VERSION = 1
@@ -253,8 +253,26 @@ def checkpoint(run: Path, state: dict) -> None:
         _publish(ready, snapshot)
 
 
+def _engine_session(run: Path) -> tuple[str, Path]:
+    """在首次启用 C++ 时为已有的 v0、v1 会话分配持久 ID。"""
+    directory = run / "engine"
+    if not os.path.lexists(directory):
+        with TemporaryDirectory(dir=run, prefix=".worldline-") as staging:
+            ready = Path(staging) / "engine"
+            ready.mkdir(mode=0o700)
+            write_json(ready / "session.json", {"session_id": uuid4().hex})
+            try:
+                _publish(ready, directory)
+            except OSError as error:
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise
+    info = _record(_directory(directory) / "session.json")
+    return _identifier(info.get("session_id"), "会话 ID"), directory / f"{uuid4().hex}.jsonl"
+
+
 def run_branch(
-    run: Path, name: str, execute: Callable[[Path, dict], None], *, checkpoint_id: str | None = None
+    run: Path, name: str, execute: Callable[..., None], *,
+    checkpoint_id: str | None = None, engine: Path | None = None,
 ) -> None:
     name = _identifier(name, "分支名")
     run = _resolved(run)
@@ -288,7 +306,13 @@ def run_branch(
                 if not changed:
                     changed = {key for key in restored if restored[key] != expected_entries[key]}
                 raise ValueError(f"检查点文件与清单不符：{min(changed)}")
-        execute(branch / "files", state)
+        files = branch / "files"
+        if engine is None:
+            execute(files, state)
+        else:
+            session_id, log = _engine_session(run)
+            with engine_client.connect(engine, files, session_id, name, log) as client:
+                execute(files, state, engine=client)
         if info is not None:
             _state(state)
         write_json(branch / "state.json", state)

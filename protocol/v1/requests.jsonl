@@ -1,0 +1,6 @@
+{"version":1,"request_id":"r1","session_id":"s1","branch_id":"B","op":"capabilities"}
+{"version":1,"request_id":"r2","session_id":"s1","branch_id":"B","op":"run_tool","tool":"list_entries","args":{}}
+{"version":1,"request_id":"r3","session_id":"s1","branch_id":"B","op":"run_tool","tool":"set_max_attempts","args":{"limit":2}}
+{"version":1,"request_id":"r4","session_id":"s1","branch_id":"B","op":"run_tool","tool":"replay_request","args":{"responses":["timeout","timeout","ok"]}}
+{"version":1,"request_id":"r3","session_id":"s1","branch_id":"B","op":"run_tool","tool":"set_max_attempts","args":{"limit":2}}
+{"version":1,"request_id":"r3","session_id":"s1","branch_id":"B","op":"run_tool","tool":"set_max_attempts","args":{"limit":3}}

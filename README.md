@@ -2,7 +2,7 @@
 
 Worldline 的目标是一个完整的 AI Agent 分叉式沙箱。Agent 在任务中保存检查点，从那里恢复多条独立的执行分支。人可以审阅每条分支的行动和结果，选择一条分支，把它的文件改动带回原工作区。
 
-当前的 M1 CLI 可在 Linux 上为已有工作区创建检查点、恢复分支并审阅结果。它只依赖 Python 3.10+ 标准库，使用目录副本运行内置的可信动作。
+当前的 M2 CLI 可在 Linux 上为已有工作区创建检查点、恢复分支并审阅结果。默认使用 Python 3.10+ 标准库。加上 `--engine cpp` 后，Python 编排器会为每条分支启动独立的 C++ 引擎。两种模式都只在目录副本里执行内置的可信动作，尚未提供操作系统级隔离。
 
 从这份原型到 Linux 单机 v1.0 的交付范围、里程碑和验收标准见 [Worldline 项目计划](docs/superpowers/plans/2026-12-06-worldline-project-plan.md)。
 
@@ -25,6 +25,26 @@ python3 -m worldline apply ./worldline-demo A
 
 也可以显式选择 B。测试结果供人判断。要观察冲突，换一个新目录运行 `demo`，手动编辑其中的 `workspace/policy.json` 再执行 `apply`。命令会报出冲突路径，以非零状态退出，保留编辑后的文件。
 
+## 用 C++ 引擎运行
+
+在 Linux 上准备支持 C++17 的编译器、CMake 和 RapidJSON 1.1 头文件。Ubuntu 可安装 `g++ cmake rapidjson-dev`。在项目根目录构建并运行下面的演示。
+
+```sh
+cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
+cmake --build build/engine --parallel 2
+ctest --test-dir build/engine --output-on-failure
+
+run_dir=$(mktemp -d)/session
+python3 -B -m worldline demo "$run_dir" --engine cpp
+python3 -B -m worldline compare "$run_dir"
+```
+
+如果头文件在自定义目录，在第一行加上 `-DRAPIDJSON_INCLUDE_DIR=/path/to/include`，该目录下应有 `rapidjson/document.h`。CLI 只启动本项目的 `build/engine/worldline-engine`。显式选择 C++ 后，如果引擎不可用，CLI 会报错退出。
+
+查看 `$run_dir/branches/A/state.json` 可看到分叉前的 `read_policy`，以及带会话、分支和请求 ID 的 `set_max_attempts`、`replay_request`。B 的两次尝试均超时，仍会产生完整的可选结果。只有 `apply` 能把选中分支的修改带回原工作区。
+
+每个引擎进程的诊断记录保存在 `$run_dir/engine/*.jsonl`。如果进程中断、应答超时或归属不符，宿主会放弃暂存分支，保留日志。遇到 `unknown` 或只有 `started` 的请求，应从已知检查点重新分叉。宿主不会自动重发。协议示例、错误码和限制见 [JSONL v1](protocol/v1/README.md)。
+
 ## 给真实工作区建立检查点
 
 下面的命令以当前项目为工作区，将会话放在项目外。默认的 `inspect` 动作会把分支顶层的条目名记入该分支的工具历史。每条命令都可以在新进程中执行。
@@ -43,9 +63,14 @@ A 和 B 都从 `start` 恢复。即使在 A 结束后编辑原工作区，B 读�
 
 导入工作区时可用 `--state FILE` 传入 UTF-8 JSON，例如 `{"task":{"goal":"审阅草稿"},"step":"choose_plan","tool_calls":[]}`。状态对象的字段名应唯一。需要保留超出浮点精度的小数时，可传字符串。遇到会在读写中丢失信息的输入，CLI 会在发布前报告错误。从分支建点时，文件和状态都取自该分支。
 
-若工作区已有普通文件 `policy.json` 且含唯一的顶层整数 `max_attempts`，可在 `fork` 时指定 `--plan A` 或 `--plan B` 运行重试演示。方案只替换这个整数，保留其他字段和文件格式。
+若工作区已有普通文件 `policy.json` 且含唯一的顶层整数 `max_attempts`，可在 `fork` 时指定 `--plan A` 或 `--plan B` 运行重试演示。方案只替换这个整数，保留其他字段和文件格式。每次 `fork` 都可以独立选择引擎。例如，构建 C++ 引擎后，可接着从上面的 `start` 检查点运行目录查看。
 
-`compare RUN BRANCH` 可单独查看一条分支。它展示 `policy.json` 相对父检查点的差异。若分支继承了更早的修改，CLI 还会展示相对首次导入基线的写回预览。决定采用该分支后使用 `apply RUN BRANCH`。M1 只写回 `policy.json` 的内容，其他文件参与快照和恢复。对任意文件增删改的审阅和写回列在 M4。
+```sh
+python3 -B -m worldline fork "$run_dir" start review --engine cpp
+python3 -B -m worldline compare "$run_dir" review
+```
+
+`compare RUN BRANCH` 可单独查看一条分支。它展示 `policy.json` 相对父检查点的差异。若分支继承了更早的修改，CLI 还会展示相对首次导入基线的写回预览。决定采用该分支后使用 `apply RUN BRANCH`。当前只写回 `policy.json` 的内容，其他文件参与快照和恢复。对任意文件增删改的审阅和写回列在 M4。
 
 ### 磁盘格式
 
@@ -54,6 +79,7 @@ A 和 B 都从 `start` 恢复。即使在 A 结束后编辑原工作区，B 读�
 | `session.json` | 格式版本、原工作区绝对路径和原始检查点 ID。新会话目录默认仅当前用户可访问 |
 | `checkpoints/<id>/` | `checkpoint.json` 记录来源，`state.json` 保存任务状态和调用历史，`files/` 保存文件，`manifest.json` 记录文件清单 |
 | `branches/<name>/` | `branch.json` 关联起始检查点和写回基线，`files/` 与 `state.json` 保存本分支的工作目录、执行记录和结果 |
+| `engine/` | 首次使用 C++ 时创建。独立的 `session.json` 保存会话 ID，每次引擎调用的事件写入一份 `.jsonl`，v0 和 v1 共用此布局 |
 
 清单使用相对路径，包含隐藏文件、未提交的修改和空目录，跳过 Git 的 `.git` 元数据。普通文件记录权限、修改时间及 SHA-256 摘要。符号链接按链接保存，内置写操作只处理普通文件。导入时会核对复制前后的条目，恢复时再对照清单。发现变动、特殊文件或存储无法保留的权限和时间精度时，命令报告失败。只有完整的检查点或分支才可见，强制终止进程后可能留下私有暂存目录。格式样例按相对路径列出七份实际生成的 JSON 记录。[会话格式样例](examples/session-v1.json)
 
@@ -63,7 +89,9 @@ A 和 B 都从 `start` 恢复。即使在 A 结束后编辑原工作区，B 读�
 | --- | --- |
 | `worldline/session.py` | 发布检查点和分支，恢复状态，区分父检查点与写回基线，执行冲突检查和写回。 |
 | `worldline/snapshots.py` | 复制真实工作区并生成清单，核对导入期间观察到的变化。 |
-| `worldline/demo.py` | 提供可信的目录查看、修改配置和重放测试动作。 |
+| `worldline/demo.py` | 编排脚本化 Agent，提供目录查看、修改配置和重放测试的 Python 实现。 |
+| `worldline/engine_client.py` | 启动并回收引擎，核对应答，处理截止时间和诊断记录。 |
+| `engine/` | 用 C++ 校验协议、识别重复请求，在分支目录内执行三种内置动作。 |
 | `worldline/__main__.py` | 提供演示、检查点、分叉、比较和显式写回命令。 |
 
 为兼容旧会话，`demo` 使用下列 v0 布局。`compare` 与 `apply` 可直接读取它。程序只在初始化样例和显式写回时写原工作区。
@@ -120,13 +148,13 @@ flowchart TB
     W <-->|采集基线、检查后写回| F
 ```
 
-第一版跨语言接口可由 Python 启动 C++ 可执行文件，通过标准输入输出收发逐行 JSON。编排器为工具请求绑定请求 ID 和分支 ID，引擎在对应的受限环境执行获准的动作，把结果交回同一分支的 Agent。
+M2 已通过标准输入输出收发逐行 JSON。Python 先从检查点恢复临时副本，再把副本设为 C++ 进程的当前工作目录。进程启动时绑定会话和分支，每个请求都要与该绑定匹配。工具参数里没有宿主路径、命令行或写回操作。
 
 在工具调用结束、结果已记录的步骤边界，编排器将任务状态与对应的文件快照一起发布为检查点。分叉时，A、B 各取一份上下文，共享只读文件基线，分别写入各自的工作区。
 
 Linux 隔离后端限制工具进程可访问的文件、网络和计算资源。只有宿主的工作区管理模块持有原工作区的写回权限，用户选定分支并通过基线检查后才执行写回。
 
-下一个里程碑 M2 将从 Python 编排器调用独立的 C++ 引擎，用内置动作验证协议。多文件写回需要先核对所有待写路径，并行调度则可复用现有的检查点和人工选择流程。
+下一步 M3 将验证 Linux 的文件、网络和资源隔离，以及取消后的进程回收。M4 可基于现有检查点独立推进多文件审阅与写回。
 
 ## 验证
 
@@ -134,4 +162,4 @@ Linux 隔离后端限制工具进程可访问的文件、网络和计算资源�
 python3 -m unittest discover -s tests -v
 ```
 
-测试涵盖 v0 兼容性、真实工作区快照、多个检查点和子分支、跨进程比较，以及显式选择和冲突保护。
+测试涵盖 v0 兼容性、真实工作区快照、子分支、显式选择、冲突保护及客户端故障处理。构建 C++ 引擎后，上述命令还会运行真实二进制的协议和 CLI 集成测试。未构建时，这组测试会明确显示跳过。CI 在每个 Python 版本上先构建引擎并运行 CTest。
