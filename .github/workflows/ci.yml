@@ -12,12 +12,16 @@ permissions:
 jobs:
   tests:
     name: unittest (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+        include:
+          - python-version: '3.10'
+            runner: ubuntu-22.04
+            require-linux: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,10 +32,12 @@ jobs:
       - name: Build and test the C++ engine
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends rapidjson-dev
+          sudo apt-get install --yes --no-install-recommends rapidjson-dev libseccomp-dev
           cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
           cmake --build build/engine --parallel 2
           ctest --test-dir build/engine --output-on-failure --no-tests=error
           test -x build/engine/worldline-engine
       - name: Run Python and cross-process tests
+        env:
+          WORLDLINE_REQUIRE_LINUX: ${{ matrix.require-linux || '0' }}
         run: python -B -m unittest discover -s tests -v

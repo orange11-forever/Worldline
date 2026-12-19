@@ -177,6 +177,7 @@ def create_checkpoint(
             session_mode &= run.stat().st_mode
 
     parent_id = None
+    environment = None
     if from_branch is not None:
         if state is not None:
             raise ValueError("从分支建检查点时必须继承已保存的状态")
@@ -184,6 +185,7 @@ def create_checkpoint(
             raise ValueError(f"没有可恢复的 v1 会话：{run}")
         branch, metadata = _branch_record(run, from_branch, info)
         parent_id = metadata["checkpoint_id"]
+        environment = metadata.get("environment")
         source = branch / "files"
         state = _record(branch / "state.json")
     else:
@@ -214,6 +216,8 @@ def create_checkpoint(
             "source_branch": from_branch,
             "root_checkpoint_id": checkpoint_id if info is None else info["root_checkpoint_id"],
         }
+        if environment is not None:
+            metadata["environment"] = environment
         write_json(checkpoint / "checkpoint.json", metadata)
         if info is None:
             (staged_run / "branches").mkdir()
@@ -272,8 +276,10 @@ def _engine_session(run: Path) -> tuple[str, Path]:
 
 def run_branch(
     run: Path, name: str, execute: Callable[..., None], *,
-    checkpoint_id: str | None = None, engine: Path | None = None,
+    checkpoint_id: str | None = None, engine: Path | None = None, isolated: bool = False,
 ) -> None:
+    if isolated and (engine is None or checkpoint_id is None):
+        raise ValueError("Linux 隔离需要 C++ 引擎和 v1 检查点")
     name = _identifier(name, "分支名")
     run = _resolved(run)
     info = _session_info(run)
@@ -307,21 +313,27 @@ def run_branch(
                     changed = {key for key in restored if restored[key] != expected_entries[key]}
                 raise ValueError(f"检查点文件与清单不符：{min(changed)}")
         files = branch / "files"
+        environment = None
         if engine is None:
             execute(files, state)
         else:
             session_id, log = _engine_session(run)
-            with engine_client.connect(engine, files, session_id, name, log) as client:
+            with engine_client.connect(engine, files, session_id, name, log, isolated=isolated) as client:
+                if isolated:
+                    environment = client.capabilities
                 execute(files, state, engine=client)
         if info is not None:
             _state(state)
         write_json(branch / "state.json", state)
         if info is not None:
-            write_json(branch / "branch.json", {
+            metadata = {
                 "name": name,
                 "checkpoint_id": checkpoint_id,
                 "root_checkpoint_id": info["root_checkpoint_id"],
-            })
+            }
+            if environment is not None:
+                metadata["environment"] = environment
+            write_json(branch / "branch.json", metadata)
         _publish(branch, destination)
 
 
