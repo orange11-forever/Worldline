@@ -25,5 +25,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run the test suite
+      - name: Build and test the C++ engine
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends rapidjson-dev
+          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/engine --parallel 2
+          ctest --test-dir build/engine --output-on-failure --no-tests=error
+          test -x build/engine/worldline-engine
+      - name: Run Python and cross-process tests
         run: python -B -m unittest discover -s tests -v

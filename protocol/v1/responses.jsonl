@@ -1,0 +1,6 @@
+{"version":1,"request_id":"r1","session_id":"s1","branch_id":"B","status":"completed","result":{"tools":["list_entries","set_max_attempts","replay_request"]}}
+{"version":1,"request_id":"r2","session_id":"s1","branch_id":"B","status":"completed","result":{"entries":["policy.json"]}}
+{"version":1,"request_id":"r3","session_id":"s1","branch_id":"B","status":"completed","result":{"before":1,"after":2}}
+{"version":1,"request_id":"r4","session_id":"s1","branch_id":"B","status":"completed","result":{"observed":["timeout","timeout"]}}
+{"version":1,"request_id":"r3","session_id":"s1","branch_id":"B","status":"completed","result":{"before":1,"after":2}}
+{"version":1,"request_id":"r3","session_id":"s1","branch_id":"B","status":"error","error":{"code":"request_conflict","message":"request_id already used for a different request"}}

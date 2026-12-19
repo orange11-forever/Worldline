@@ -1,0 +1,11 @@
+#pragma once
+
+#include <iosfwd>
+#include <string_view>
+
+namespace worldline {
+
+// One process, one host-selected branch directory, one request cache.
+void serve(std::string_view session, std::string_view branch, std::istream& in, std::ostream& out);
+
+}  // namespace worldline

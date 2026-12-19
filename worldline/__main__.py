@@ -5,7 +5,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from . import demo, session
+from . import demo, engine_client, session
 
 
 def _print_result(result) -> None:
@@ -37,7 +37,7 @@ def compare(run: Path, branch: str | None = None) -> None:
         print()
 
 
-def run_demo(run: Path) -> None:
+def run_demo(run: Path, *, engine: Path | None = None) -> None:
     try:
         run.mkdir(parents=True)
     except FileExistsError as error:
@@ -45,7 +45,7 @@ def run_demo(run: Path) -> None:
     state = demo.seed_workspace(run / "workspace")
     session.checkpoint(run, state)
     for name, execute in demo.PLANS.items():
-        session.run_branch(run, name, execute)
+        session.run_branch(run, name, execute, engine=engine)
     print(f"原工作区：{run / 'workspace'}")
     print(f"检查点：{run / 'checkpoint'}\n")
     compare(run)
@@ -61,7 +61,7 @@ def _parse_args() -> argparse.Namespace:
         command.add_argument("run", type=Path, metavar="RUN", help="会话目录")
         return command
 
-    add_command("demo", "在新目录创建检查点并运行两条演示分支")
+    demo_cmd = add_command("demo", "在新目录创建检查点并运行两条演示分支")
     checkpoint = add_command("checkpoint", "导入已有工作区或从已完成的分支保存检查点")
     source = checkpoint.add_mutually_exclusive_group(required=True)
     source.add_argument("--workspace", type=Path, metavar="DIR", help="要导入的工作区")
@@ -75,6 +75,11 @@ def _parse_args() -> argparse.Namespace:
     fork.add_argument(
         "--plan", choices=demo.ACTIONS, default="inspect", help="要运行的内置方案（默认 inspect）"
     )
+    for command in (demo_cmd, fork):
+        command.add_argument(
+            "--engine", choices=("python", "cpp"), default="python",
+            help="执行可信内置动作的引擎（默认 python，cpp 需预先构建）",
+        )
 
     compare_cmd = add_command("compare", "查看已完成分支的文件差异和运行结果")
     compare_cmd.add_argument("branch", metavar="BRANCH", nargs="?", help="只查看这个分支，省略时列出全部")
@@ -114,8 +119,13 @@ def _read_state(path: Path) -> dict:
 def main() -> int:
     args = _parse_args()
     try:
+        engine = None
+        if getattr(args, "engine", None) == "cpp":
+            engine = engine_client.BINARY
+            if not engine.is_file():
+                raise ValueError(f"engine_unavailable：请先按 README 构建 C++ 引擎 {engine}")
         if args.command == "demo":
-            run_demo(args.run)
+            run_demo(args.run, engine=engine)
         elif args.command == "checkpoint":
             state = _read_state(args.state) if args.state is not None else None
             checkpoint_id = session.create_checkpoint(
@@ -128,7 +138,8 @@ def main() -> int:
             print(checkpoint_id)
         elif args.command == "fork":
             session.run_branch(
-                args.run, args.branch, demo.ACTIONS[args.plan], checkpoint_id=args.checkpoint
+                args.run, args.branch, demo.ACTIONS[args.plan],
+                checkpoint_id=args.checkpoint, engine=engine,
             )
             print(f"已从检查点 {args.checkpoint} 运行分支 {args.branch}。")
         elif args.command == "compare":
@@ -138,6 +149,9 @@ def main() -> int:
                 print(f"已写回分支 {args.branch} 的 {demo.POLICY}")
             else:
                 print(f"分支 {args.branch} 的 {demo.POLICY} 无改动。")
+    except KeyboardInterrupt:
+        print("操作已中断。", file=sys.stderr)
+        return 130
     except (session.ConflictError, OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
