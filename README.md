@@ -2,7 +2,7 @@
 
 Worldline 的目标是一个完整的 AI Agent 分叉式沙箱。Agent 在任务中保存检查点，从那里恢复多条独立的执行分支。人可以审阅每条分支的行动和结果，选择一条分支，把它的文件改动带回原工作区。
 
-当前的 M2 CLI 可在 Linux 上为已有工作区创建检查点、恢复分支并审阅结果。默认使用 Python 3.10+ 标准库。加上 `--engine cpp` 后，Python 编排器会为每条分支启动独立的 C++ 引擎。两种模式都只在目录副本里执行内置的可信动作，尚未提供操作系统级隔离。
+M3 CLI 可以在 Linux 上为已有工作区创建检查点、恢复分支并审阅结果。用 `fork --engine linux` 让 C++ 引擎在隔离环境中读写分支文件、运行登记的 Python 单元测试。默认的 Python 3.10+ 标准库模式和 `--engine cpp` 保留可信目录演示，两者均无操作系统级隔离。
 
 从这份原型到 Linux 单机 v1.0 的交付范围、里程碑和验收标准见 [Worldline 项目计划](docs/superpowers/plans/2026-12-06-worldline-project-plan.md)。
 
@@ -27,7 +27,7 @@ python3 -m worldline apply ./worldline-demo A
 
 ## 用 C++ 引擎运行
 
-在 Linux 上准备支持 C++17 的编译器、CMake 和 RapidJSON 1.1 头文件。Ubuntu 可安装 `g++ cmake rapidjson-dev`。在项目根目录构建并运行下面的演示。
+在 Linux 上准备支持 C++17 的编译器、CMake 和 RapidJSON 1.1 头文件。构建 Linux 隔离后端还需 libseccomp 开发包。Ubuntu 可安装 `g++ cmake rapidjson-dev libseccomp-dev python3`。在项目根目录构建并运行下面的演示。
 
 ```sh
 cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
@@ -44,6 +44,36 @@ python3 -B -m worldline compare "$run_dir"
 查看 `$run_dir/branches/A/state.json` 可看到分叉前的 `read_policy`，以及带会话、分支和请求 ID 的 `set_max_attempts`、`replay_request`。B 的两次尝试均超时，仍会产生完整的可选结果。只有 `apply` 能把选中分支的修改带回原工作区。
 
 每个引擎进程的诊断记录保存在 `$run_dir/engine/*.jsonl`。如果进程中断、应答超时或归属不符，宿主会放弃暂存分支，保留日志。遇到 `unknown` 或只有 `started` 的请求，应从已知检查点重新分叉。宿主不会自动重发。协议示例、错误码和限制见 [JSONL v1](protocol/v1/README.md)。
+
+## 在 Linux 沙箱中修改文件并运行测试
+
+首个后端面向允许非特权用户命名空间的 x86-64 Linux，使用 Debian / Ubuntu 布局的系统 Python。按上一节构建引擎后，以普通用户在项目根目录执行以下命令。缺少隔离能力时会报 `sandbox_unavailable`，不会切换到目录演示。详细条件、资源上限与未覆盖的风险见 [Linux 隔离说明](docs/linux-sandbox.md)。
+
+```sh
+base=$(mktemp -d)
+mkdir -p "$base/project/tests"
+printf '%s\n' '{"max_attempts":1}' > "$base/project/policy.json"
+cat > "$base/project/tests/test_policy.py" <<'PY'
+import json
+from pathlib import Path
+import unittest
+
+class Retry(unittest.TestCase):
+    def test_budget(self):
+        policy = json.loads(Path("policy.json").read_bytes())
+        self.assertGreaterEqual(policy["max_attempts"], 3)
+PY
+
+python3 -B -m worldline checkpoint "$base/run" --workspace "$base/project" --id start
+python3 -B -m worldline fork "$base/run" start A --engine linux --actions examples/linux-actions.json
+python3 -B -m worldline fork "$base/run" start B --engine linux
+python3 -B -m worldline compare "$base/run"
+cat "$base/project/policy.json"
+```
+
+A 按[动作文件](examples/linux-actions.json)读取配置、把重试次数写成 3，再运行测试。B 从同一个检查点恢复，省略 `--actions` 时只运行测试。A 通过，B 失败，原文件仍为 1。测试正常退出时，即使退出码非零，仍可在 `branches/B/state.json` 查看标准输出、标准错误和退出码。按 Ctrl+C 取消当前分支会回收工具进程并丢弃暂存副本。
+
+决定选 A 时再执行 `python3 -B -m worldline apply "$base/run" A`。此版本的 `compare` 和 `apply` 仍只处理工作区顶层已有的普通文件 `policy.json`。其他文件的改动留在分支副本中。
 
 ## 给真实工作区建立检查点
 
@@ -89,9 +119,9 @@ python3 -B -m worldline compare "$run_dir" review
 | --- | --- |
 | `worldline/session.py` | 发布检查点和分支，恢复状态，区分父检查点与写回基线，执行冲突检查和写回。 |
 | `worldline/snapshots.py` | 复制真实工作区并生成清单，核对导入期间观察到的变化。 |
-| `worldline/demo.py` | 编排脚本化 Agent，提供目录查看、修改配置和重放测试的 Python 实现。 |
+| `worldline/demo.py` | 编排可信演示和隔离动作序列，向引擎请求已登记的工具。 |
 | `worldline/engine_client.py` | 启动并回收引擎，核对应答，处理截止时间和诊断记录。 |
-| `engine/` | 用 C++ 校验协议、识别重复请求，在分支目录内执行三种内置动作。 |
+| `engine/` | 用 C++ 校验协议、识别重复请求，区分可信目录演示和 Linux 隔离后端。 |
 | `worldline/__main__.py` | 提供演示、检查点、分叉、比较和显式写回命令。 |
 
 为兼容旧会话，`demo` 使用下列 v0 布局。`compare` 与 `apply` 可直接读取它。程序只在初始化样例和显式写回时写原工作区。
@@ -111,7 +141,7 @@ Git worktree 通常从某个提交检出文件，各工作目录共享 Git 对�
 
 第一版唯一的写回目标是已有的 `policy.json`。选中分支后，程序在原文件同目录准备临时文件，核对原文件的类型、内容、权限和修改时间，再用原子替换提交单文件改动。删除、换成链接或编辑过的目标都会触发冲突。演示按顺序运行，核对与替换之间若有外部程序同时写入，文件系统不提供跨进程的比较并交换保证。
 
-分支目录只用于分开保存数据，不能隔离任意命令。假 Agent 没有 Shell、网络、动态加载代码或执行工作区脚本的接口。
+分支目录只用于分开保存数据。可信演示不会执行工作区脚本。显式选择 Linux 模式后，只有登记的测试配置可以启动项目代码，工具参数中没有 Shell 或命令行入口。
 
 ## 通向完整沙箱
 
@@ -154,7 +184,7 @@ M2 已通过标准输入输出收发逐行 JSON。Python 先从检查点恢复�
 
 Linux 隔离后端限制工具进程可访问的文件、网络和计算资源。只有宿主的工作区管理模块持有原工作区的写回权限，用户选定分支并通过基线检查后才执行写回。
 
-下一步 M3 将验证 Linux 的文件、网络和资源隔离，以及取消后的进程回收。M4 可基于现有检查点独立推进多文件审阅与写回。
+M3 使用每次工具调用独立的 Linux 命名空间和进程树，文件通过分支副本在调用之间保留。M4 将基于现有检查点推进多文件审阅与写回。
 
 ## 验证
 
@@ -163,3 +193,5 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试涵盖 v0 兼容性、真实工作区快照、子分支、显式选择、冲突保护及客户端故障处理。构建 C++ 引擎后，上述命令还会运行真实二进制的协议和 CLI 集成测试。未构建时，这组测试会明确显示跳过。CI 在每个 Python 版本上先构建引擎并运行 CTest。
+
+缺少 Linux 隔离能力时，常规测试会报告哪些探针未验证。验收 M3 时使用 `WORLDLINE_REQUIRE_LINUX=1 python3 -m unittest discover -s tests -v`，要求真实后端可用。CI 在 Python 3.10 的任务中启用此要求。

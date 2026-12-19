@@ -131,3 +131,13 @@ class EngineClientTests(unittest.TestCase):
         self.assertEqual(session.branch_names(self.run_dir), [])
         self.assertEqual(self.policy.read_bytes(), b'{"max_attempts":1}\n')
         self.assertEqual(self.events()[-1]["code"], "engine_unavailable")
+
+    def test_isolated_request_rejects_trusted_engine_before_dispatch(self):
+        from worldline.engine_client import connect
+
+        self.make_engine("sys.exit(0)")
+        with self.assertRaisesRegex(ValueError, "protocol_error"):
+            with connect(self.binary, self.workspace, "s", "A", self.root / "log", isolated=True):
+                self.fail("可信目录引擎不可用于 Linux 工具")
+        self.assert_reaped()
+        self.assertEqual(self.policy.read_bytes(), b'{"max_attempts":1}\n')

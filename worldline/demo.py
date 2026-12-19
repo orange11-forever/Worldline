@@ -5,7 +5,7 @@ import re
 from functools import partial
 from pathlib import Path
 
-from .engine_client import EngineClient
+from .engine_client import EngineClient, LINUX_TOOLS
 from .session import read_json, write_json
 
 
@@ -115,3 +115,31 @@ def inspect_workspace(workspace: Path, state: dict, *, engine: EngineClient | No
 
 PLANS = {"A": partial(run_retry_plan, limit=3), "B": partial(run_retry_plan, limit=2)}
 ACTIONS = {"inspect": inspect_workspace, **PLANS}
+
+
+def linux_plan(actions: object):
+    """只接受工具意图。归属字段、测试命令、工作目录和权限均由宿主绑定。"""
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 31:
+        raise ValueError("Linux 动作文件需要含 1 至 31 项的 JSON 数组")
+    for item in actions:
+        if (not isinstance(item, dict) or item.keys() != {"tool", "args"}
+                or not isinstance(item["tool"], str) or item["tool"] not in LINUX_TOOLS
+                or not isinstance(item["args"], dict)):
+            raise ValueError("每项只能含已登记的 tool 字符串和 args 对象")
+    return partial(_run_linux, actions=actions)
+
+
+def _run_linux(workspace: Path, state: dict, *, engine: EngineClient, actions: list) -> None:
+    for item in actions:
+        call = engine.run_tool(item["tool"], item["args"])
+        state["tool_calls"].append(call)
+    if call["tool"] == "run_tests":
+        code = call["result"]["exit_code"]
+        state["result"] = {
+            "test": call["args"]["profile"],
+            "passed": code == 0,
+            "reason": None if code == 0 else f"退出码 {code}，详细输出见分支 state.json 的工具记录",
+        }
+    else:
+        state["result"] = {"summary": f"已完成 {len(actions)} 项隔离动作，详见分支 state.json"}
+    state["step"] = "finished"
