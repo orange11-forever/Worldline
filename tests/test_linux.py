@@ -330,6 +330,37 @@ class LinuxTests(unittest.TestCase):
                 self.assertFalse((self.run_dir / "engine").exists())
         self.assertEqual(session.branch_names(self.run_dir), [])
 
+    def test_sandbox_file_and_test_side_effects_form_one_reviewed_result(self):
+        self.require_backend()
+        (self.work / "a.txt").write_bytes(b"source")
+        (self.work / "z.txt").write_bytes(b"obsolete")
+        self.script("""
+            import unittest
+            from pathlib import Path
+            class Changes(unittest.TestCase):
+                def test_build(self):
+                    self.assertEqual(Path("a.txt").read_bytes(), b"updated")
+                    Path("output.bin").write_bytes(b"\\x00\\xff")
+                    Path("z.txt").unlink()
+        """)
+        actions = self.root / "actions.json"
+        actions.write_text(json.dumps([
+            {"tool": "edit_file", "args": {"path": "a.txt", "content": "updated"}},
+            {"tool": "run_tests", "args": PROFILE},
+        ]))
+        self.cli("checkpoint", "--workspace", self.work, "--id", "start")
+        self.cli("fork", "start", "A", "--engine", "linux", "--actions", actions)
+        report = self.cli("compare", "A").stdout
+        for fragment in ("通过", "修改 a.txt", "新增 output.bin", "删除 z.txt"):
+            self.assertIn(fragment, report)
+        self.assertFalse((self.work / "output.bin").exists())
+        self.assertEqual((self.work / "a.txt").read_bytes(), b"source")
+        self.assertTrue((self.work / "z.txt").exists())
+        self.cli("apply", "A")
+        self.assertEqual((self.work / "output.bin").read_bytes(), b"\x00\xff")
+        self.assertEqual((self.work / "a.txt").read_bytes(), b"updated")
+        self.assertFalse((self.work / "z.txt").exists())
+
     def test_script_requires_explicit_backend_and_never_publishes_denied_action(self):
         self.require_backend()
         self.cli("checkpoint", "--workspace", self.work, "--id", "start")
